@@ -39,7 +39,7 @@ FlashTopK needs Python 3.10+, PyTorch 2.6+, Triton 3.3+ and CuTe DSL (`nvidia-cu
 
 ```bash
 # Install into an existing SGLang / PyTorch environment without overriding pinned deps:
-pip install --no-deps git+https://github.com/sii-system/sii-FlashTopK.git@v0.1.0-sii2
+pip install --no-deps git+https://github.com/sii-system/FlashTopK.git@v0.1.0-sii2
 
 # Or from a local checkout:
 pip install -e .            # torch >= 2.6, triton >= 3.3, nvidia-cutlass-dsl >= 4.5, apache-tvm-ffi
