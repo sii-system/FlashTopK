@@ -49,7 +49,7 @@ pip install -e .            # torch >= 2.6, triton >= 3.3, nvidia-cutlass-dsl >=
 pip install -e .[test]      # pytest for the test suite
 ```
 
-> **Note:** This fork adds backward-compatible caller-owned `scratch`, wave-aware `adaptive_threshold`, and optional `Selector` hooks for `sii-sglang` on top of `Tencent-Hunyuan/FlashTopK@7c14877`. The main branch includes the upstream SM100 optimization and packaging changes, intentionally excludes the upstream PyPI Trusted Publishing workflow, and does not require a separate release tag.
+> **Note:** This fork adds backward-compatible caller-owned `scratch`, wave-aware `adaptive_threshold`, and optional `Selector` hooks for `sii-sglang` on top of `Tencent-Hunyuan/FlashTopK@fe59a167d81198c431c44f3f4390501a4ad19b52`. This revision includes the upstream SM100 optimization and packaging changes, intentionally excludes the upstream PyPI Trusted Publishing workflow, and does not require a separate release tag.
 
 ### Quick start
 

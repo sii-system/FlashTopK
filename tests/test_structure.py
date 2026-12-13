@@ -276,3 +276,38 @@ def test_workspace_bytes():
     without = flashtopk.workspace_bytes(4096, 131072)
     assert without == flashtopk.workspace_bytes(4096, 131072, return_scores=True) + 4096 * TOPK * 4
     assert without >= (sel._arena.numel() + sel._scores.numel()) * 4
+    # Full peak bytes include pruning plan + survivor mask when adaptive pruning applies.
+    assert flashtopk.workspace_bytes(0, 131072) == 0
+    off_bytes = flashtopk.workspace_bytes(4096, 1 << 20, pruning="off")
+    adapt_bytes = flashtopk.workspace_bytes(4096, 1 << 20, pruning="adaptive")
+    assert adapt_bytes > off_bytes
+    assert flashtopk.workspace_bytes(4096, 65536, pruning="adaptive") == flashtopk.workspace_bytes(
+        4096, 65536, pruning="off"
+    )
+    # Monotonic in rows across the candidate_cap boundary (1023 -> 1024).
+    assert flashtopk.workspace_bytes(1024, 1 << 20) >= flashtopk.workspace_bytes(1023, 1 << 20)
+    # Peak allocated memory of an adaptive pruning call matches workspace_bytes() within allocator block rounding.
+    del sel
+    q, kv, s, w, ks, ke = make_call(512, 131072, torch.float8_e4m3fn, seed=55)
+    out = torch.empty(512, TOPK, dtype=torch.int32, device="cuda")
+    flashtopk.Selector(TOPK, dtype=torch.float8_e4m3fn, chunk_size=512).run(q, kv, w, ks, ke, s, out=out)
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    flashtopk.Selector(TOPK, dtype=torch.float8_e4m3fn, chunk_size=512).run(q, kv, w, ks, ke, s, out=out)
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated() - base
+    est = flashtopk.workspace_bytes(512, 131072, topk=TOPK, chunk_size=512)
+    # Caching allocator refuses to split a <1 MiB remainder off a >1 MiB block (e.g. 1.125 MiB q_prune -> 2 MiB).
+    assert abs(peak - est) <= 2 * 1024 * 1024
+
+
+def test_will_prune_and_zero_row_warmup():
+    assert not flashtopk.will_prune(1, 131072)
+    assert not flashtopk.will_prune(511, 131072)
+    assert not flashtopk.will_prune(512, 131072 - 1)
+    assert flashtopk.will_prune(512, 131072)
+    assert flashtopk.will_prune(512, 131072, dtype=torch.bfloat16)
+    sel = flashtopk.Selector(TOPK, dtype=torch.float8_e4m3fn).plan(0, 0, warmup=True)
+    assert sel._arena is None and sel.max_rows == 0

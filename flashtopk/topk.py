@@ -31,9 +31,9 @@ import torch
 
 from . import plan as planner
 from .kernels import launch
-from .kernels.common import HEAD_DIM, PRUNE_COLS_24
+from .kernels.common import HEAD_DIM, NEXT_N, NUM_HEADS, PRUNE_COLS_24
 from .kernels.selection import H_CAND_MAX, HEALTH_WORDS, RECOVERY_ROWS
-from .recovery import Recovery, stage_rows
+from .recovery import Recovery, recovery_splits, stage_rows
 
 NUM_BUCKETS = 256
 SAMPLE_LEN = 8192
@@ -44,6 +44,7 @@ DENSE_DIRECT_MAX_KEYS = 8192
 # A sampled row's gate starts at about GATE_SLACK * topk candidates (recovery covers a miss), and no tighter than
 # the K_MIN-th best sample.
 GATE_SLACK = 2.0
+GATE_SLACK_FP8 = 1.80
 K_MIN = 32
 # A row read whole aims its gate at its (topk + SEED_MARGIN)-th best key, so a gate bucket of exactly topk keys
 # cannot drop the topk-th.
@@ -95,15 +96,77 @@ class _Take:
         return None if self.buf is None else self.buf[start : start + size].view(dtype).view(shape)
 
 
+def _device_index(device: Optional[Union[torch.device, str, int]]) -> Optional[int]:
+    if device is None:
+        return torch.cuda.current_device() if torch.cuda.is_available() else None
+    if isinstance(device, int):
+        return device
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        raise ValueError(f"device must be CUDA, got {dev}")
+    return dev.index if dev.index is not None else torch.cuda.current_device()
+
+
+def will_prune(rows: int, keys: int, *, dtype: torch.dtype = torch.float8_e4m3fn,
+               device: Optional[Union[torch.device, str, int]] = None) -> bool:
+    """Whether adaptive key pruning can activate for a call of ``rows`` query rows over ``keys`` keys on ``device``."""
+    if dtype not in (torch.float8_e4m3fn, torch.bfloat16):
+        raise ValueError(f"dtype must be torch.float8_e4m3fn or torch.bfloat16, got {dtype}")
+    if rows < planner.ADAPTIVE_MIN_ROWS or keys < planner.ADAPTIVE_MIN_KEYS:
+        return False
+    dev_idx = _device_index(device)
+    if dev_idx is None:
+        return False
+    bf16 = dtype == torch.bfloat16
+    if planner.adaptive_threshold(dev_idx, bf16, keys) > 0.0:
+        return True
+    if keys >= planner.THREE_WAY_MIN_KEYS and torch.cuda.get_device_capability(dev_idx)[0] == 10:
+        return planner.adaptive_threshold(dev_idx, bf16, keys, cols=PRUNE_COLS_24) > 0.0
+    return False
+
+
 def workspace_bytes(max_rows: int, max_kv: int, topk: int = 2048, chunk_size: Optional[int] = None,
-                    return_scores: bool = False) -> int:
-    """Device memory a Selector planned for (max_rows, max_kv) holds, about: dominated by the candidate buffers
-    (2 * 4 bytes * rows * candidate_cap), for at most chunk_size rows, plus a slice's scores without return_scores."""
+                    return_scores: bool = False, *, dtype: torch.dtype = torch.float8_e4m3fn,
+                    pruning: str = "adaptive",
+                    device: Optional[Union[torch.device, str, int]] = None) -> int:
+    """Peak device memory (bytes) of a Selector planned for ``(max_rows, max_kv)`` plus per-call transient buffers
+    (pruning plan and survivor mask when ``pruning`` can activate, and SM90's transposed Q operand)."""
+    if max_rows < 0 or max_kv < 0:
+        raise ValueError(f"max_rows and max_kv must be non-negative, got {max_rows}, {max_kv}")
+    if dtype not in (torch.float8_e4m3fn, torch.bfloat16):
+        raise ValueError(f"dtype must be torch.float8_e4m3fn or torch.bfloat16, got {dtype}")
+    if pruning not in PRUNING:
+        raise ValueError(f"pruning must be one of {PRUNING}, got {pruning!r}")
     max_rows = min(max_rows, chunk_size or DEFAULT_CHUNK_SIZE)
+    if max_rows == 0:
+        return 0
+    elem_bytes = 2 if dtype == torch.bfloat16 else 1
     rows = [r for r in (max_rows, min(max_rows, 1023), min(max_rows, 127)) if r > 0]
     arena = max(_arena_elements(r, max_kv, topk) for r in rows) * 4
     scores = 0 if return_scores else max_rows * topk * 4
-    return arena + scores + max_rows * (4 * 4 + 3 * 4) + RECOVERY_ROWS * 32 * 128 * 2
+    rec_splits = recovery_splits(max_kv) if max_kv > 0 else 1
+    rec_stage = (RECOVERY_ROWS * rec_splits * topk * 8) if rec_splits > 1 else 0
+    selector_bytes = (
+        arena
+        + scores
+        + max_rows * (14 * 4)
+        + SAMPLE_LEN * (HEAD_DIM * elem_bytes + 4)
+        + RECOVERY_ROWS * (NUM_HEADS * HEAD_DIM * elem_bytes + NUM_HEADS * 4 + 3 * 4)
+        + rec_stage
+    )
+    dev_idx = _device_index(device)
+    arch_major = torch.cuda.get_device_capability(dev_idx)[0] if dev_idx is not None else 10
+    prune_bytes = 0
+    if max_kv > 0 and (pruning == "always" or (pruning == "adaptive" and will_prune(max_rows, max_kv, dtype=dtype,
+                                                                                    device=dev_idx))):
+        three_way = pruning == "adaptive" and arch_major == 10 and max_kv >= planner.THREE_WAY_MIN_KEYS
+        prune_bytes = planner.pruning_workspace_bytes(max_rows, max_kv, dtype, arch_major, three_way=three_way)
+    sm90_q_bytes = (
+        math.ceil(max_rows / NEXT_N) * NEXT_N * NUM_HEADS * HEAD_DIM * elem_bytes
+        if arch_major == 9
+        else 0
+    )
+    return selector_bytes + prune_bytes + sm90_q_bytes
 
 
 def windows_from_cu_seqlens(cu_seqlens_q: torch.Tensor, cu_seqlens_k: torch.Tensor) -> Tuple[torch.Tensor,
@@ -257,7 +320,7 @@ class Selector:
             self.compile()
         max_rows = min(max_rows, self.chunk_size)
         max_rows, max_kv = max(max_rows, self.max_rows), max(max_kv, self.max_kv)
-        if max_rows == self.max_rows and max_kv == self.max_kv and self._arena is not None:
+        if max_rows == 0 or (max_rows == self.max_rows and max_kv == self.max_kv and self._arena is not None):
             return self
         dev = self.device
         self._plan_rows(max_rows)
@@ -292,6 +355,7 @@ class Selector:
         stage = 0 if self.finish is not None else stage_rows(seq_len_kv)
         can_prune = self.pruning == "always" or (
             self.pruning == "adaptive" and self._prune_threshold(num_q, seq_len_kv) > 0.0
+            and (self.force_prune or (num_q >= planner.ADAPTIVE_MIN_ROWS and seq_len_kv >= planner.ADAPTIVE_MIN_KEYS))
         )
         cap = self._candidate_cap(num_q, seq_len_kv)
         return SimpleNamespace(
@@ -426,10 +490,18 @@ class Selector:
         health, bad_rows = self._health, self._bad_rows
         cand_cnt = self._cand_cnt[:num_q]
         mode = self.pruning
-        if mode == "adaptive" and not planner.adaptive_eligible(q, seq_len_kv):
-            mode = "off"
+        threshold = self._prune_threshold(num_q, seq_len_kv)
+        if mode == "adaptive":
+            if threshold <= 0:
+                mode = "off"
+            elif self.force_prune:
+                mode = "always"
+            elif not planner.adaptive_eligible(q, seq_len_kv):
+                mode = "off"
+                threshold = 0.0
         # Short-KV direct dense path: avoid scoring a short KV window twice (sample + scan).
-        if (mode == "off" and seq_len_kv <= min(DENSE_DIRECT_MAX_KEYS, 16 * topk)
+        # A caller-provided finish needs the normal path’s slice metadata.
+        if (self.finish is None and mode == "off" and seq_len_kv <= min(DENSE_DIRECT_MAX_KEYS, 16 * topk)
                 and seq_len_kv <= 2 * cap and num_q * seq_len_kv <= arena.numel()):
             dense = arena[: num_q * seq_len_kv].view(num_q, seq_len_kv)
             scope = launch.sm90_q_scope(q)
@@ -446,7 +518,7 @@ class Selector:
         th_bucket = self._th_bucket[:num_q]
         lo, hi = self._lo[:num_q], self._hi[:num_q]
         seed_topk = min(topk + SEED_MARGIN, cap)
-        slack = GATE_SLACK * topk
+        slack = (GATE_SLACK if kv_scales is None else GATE_SLACK_FP8) * topk
         pruned = False
         estimate = None
 
@@ -457,15 +529,13 @@ class Selector:
             launch.seed_prep(sample, ks, ke, lo, hi, seed_topk, slack, min(K_MIN, seed_topk), origin, inv_delta,
                              th_bucket, cand_cnt)
             seed_bucket = th_bucket.clone() if self.observe_mask else None
-            threshold = self._prune_threshold(num_q, seq_len_kv)
             gate = (origin, inv_delta, th_bucket, cand_val, cand_idx, cand_cnt)
-            mode = self.pruning
-            if mode == "adaptive" and (
-                threshold <= 0.0 or not planner.adaptive_eligible(q, seq_len_kv)
-            ):
-                mode = "off"
-            if mode == "adaptive" and self.force_prune:
-                mode = "always"
+            if self.finish is not None:
+                # The fork exposes the device decision to finish() for per-slice diagnostics.
+                if mode == "off":
+                    self._flag.zero_()
+                elif mode == "always":
+                    self._flag.fill_(1)
             if mode != "off" and self.observe_mask:
                 if mask is None:
                     mask = torch.zeros(launch.mask_shape(num_q, seq_len_kv), dtype=torch.int32, device=q.device)
