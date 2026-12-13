@@ -6,7 +6,7 @@ See the [README](../README.md) for the score, installation and a first call.
 
 - **Exact:** rows the sampled threshold misses are rescored on the GPU (recovery), so every row is the exact top-k. Recovery is always on.
 - **Deterministic:** ties at the k-th score keep the smallest key indices. The output is sorted by score, then by index.
-- **Adaptive key pruning:** from 128K keys, each call decides on the GPU whether to skip keys by a score bound (see [Configuration](#configuration)).
+- **Adaptive key pruning:** from 128K keys and 512 query rows, each call decides on the GPU whether to skip keys by a score bound (on SM100 from 256K keys, 3-way across full scan, 16-column, and 24-column pruning; see [Configuration](#configuration)).
 - **Asynchronous:** a call never synchronizes with the host. Selection carries no gradient.
 
 ## flashtopk.select
@@ -52,8 +52,10 @@ num_heads: must be 32. dtype: torch.float8_e4m3fn or torch.bfloat16. device: def
 selector.plan(max_rows, max_kv, warmup=True) -> Selector
 """Allocates the workspace for calls of up to max_rows query rows over max_kv keys: about
 8 * min(max_rows, chunk_size) * max(4 * topk, 16384) bytes, plus a slice's scores (4 * min(max_rows, chunk_size) *
-topk bytes) unless return_scores. flashtopk.workspace_bytes(max_rows, max_kv, topk, chunk_size, return_scores) gives it.
-With warmup, compiles every CuTe kernel variant these calls can take.
+topk bytes) unless return_scores. flashtopk.workspace_bytes(max_rows, max_kv, topk, chunk_size, return_scores,
+dtype=..., pruning=..., device=...) gives a call's full peak memory, including the pruning plan and mask.
+With warmup, compiles every CuTe kernel variant these calls can take; plan(0, 0, warmup=True) compiles without
+allocating a workspace.
 Optional: run() grows the plan when a call is larger.
 """
 
@@ -63,6 +65,7 @@ selector.run(q, kv, weights, ks, ke, kv_scales=None, out=None) -> indices, or (s
 selector.last_info
 """The last call's record. It stays on the GPU until read; reading synchronizes.
     pruned: bool. Whether the call pruned keys.
+    prune_cols: int. Pruning width taken by the call: 0 (full scan), 16, or 24.
     bad_rows: int. The rows recovery rescored.
     health: int64[8]. [0] rows whose candidates overflowed, [1] rows that came up short, [7] bad rows.
 """
@@ -78,6 +81,13 @@ indices = selector.run(q, kv, weights, ks, ke, kv_scales)
 ## Other interfaces
 
 ```python
+flashtopk.will_prune(rows, keys, *, dtype=torch.float8_e4m3fn, device=None) -> bool
+"""Whether adaptive key pruning can activate for a call of rows query rows over keys keys on device."""
+
+flashtopk.workspace_bytes(max_rows, max_kv, topk=2048, chunk_size=None, return_scores=False, *,
+                          dtype=torch.float8_e4m3fn, pruning="adaptive", device=None) -> int
+"""Peak device memory (bytes) of one call: Selector workspace plus pruning plan, survivor mask, and SM90 Q operand."""
+
 flashtopk.windows_from_cu_seqlens(cu_seqlens_q, cu_seqlens_k) -> (ks, ke)
 """Causal windows of packed sequences (varlen prefill), int32.
 The queries of sequence i are the last of its keys. Query t of sequence i sees keys
@@ -96,7 +106,8 @@ flashtopk.supported(q, kv=None) -> bool
 ## Configuration
 
 - `FLASHTOPK_PRUNING`: `adaptive` (the default), `always` or `off`. `pruning=` sets it per selector.
-- `FLASHTOPK_PRUNE_COSTS="p,c,b"`: overrides this GPU's pruning cost model (see [Hardware and model support](hardware.md)).
+- `FLASHTOPK_PRUNE_COSTS="p,c,b"`: overrides this GPU's 16-column pruning cost model (see [Hardware and model support](hardware.md)).
+- `FLASHTOPK_PRUNE_COSTS_24="p,c,b"`: overrides SM100's 24-column pruning cost model.
 
 ## Training and context parallelism
 

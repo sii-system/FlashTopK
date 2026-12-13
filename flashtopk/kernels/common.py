@@ -14,9 +14,15 @@ NUM_HEADS = 32
 HEAD_DIM = 128
 NEXT_N = 8  # query rows of a scan tile
 BLOCK_KV = 128  # keys of a KV block: KV splits and the pruning mask are counted in these
-PRUNE_BLOCK_Q = 16  # query rows of a pruning tile
-PRUNE_COLS = 16  # columns of the pruning operand
+PRUNE_BLOCK_Q = 16  # query rows of a row-split pruning tile (SM90, SM100 16-col & FP8 24-col)
+PRUNE_COLS = 16  # default columns of the pruning operand
+PRUNE_COLS_24 = 24  # tighter 24-column pruning operand (SM100: 22 retained + 2 agg; 16-row FP8, 8-row BF16)
 REFINE_BLOCK_Q = 8  # query rows of a refine tile
+
+
+def prune_block_q(cols: int = PRUNE_COLS, bf16: bool = False) -> int:
+    """Query rows per SM100 pruning tile (8 for BF16 24-col key-split, 16 for row-split modes)."""
+    return REFINE_BLOCK_Q if (cols == PRUNE_COLS_24 and bf16) else PRUNE_BLOCK_Q
 
 
 @dsl_user_op
@@ -26,6 +32,28 @@ def store_global_b32(address, value, *, loc=None, ip=None) -> None:
         [cutlass.Int64(address).ir_value(loc=loc, ip=ip), Int32(value).ir_value(loc=loc, ip=ip)],
         "st.global.b32 [$0], $1;",
         "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def store_global_v4_b32(address, v0, v1, v2, v3, *, loc=None, ip=None) -> None:
+    """One 16-byte global vector store through a raw byte address."""
+    llvm.inline_asm(
+        None,
+        [
+            cutlass.Int64(address).ir_value(loc=loc, ip=ip),
+            Int32(v0).ir_value(loc=loc, ip=ip),
+            Int32(v1).ir_value(loc=loc, ip=ip),
+            Int32(v2).ir_value(loc=loc, ip=ip),
+            Int32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -58,6 +86,24 @@ def select_i32(predicate, true_value, false_value, *, loc=None, ip=None):
             cutlass.Boolean(predicate).ir_value(loc=loc, ip=ip),
             Int32(true_value).ir_value(loc=loc, ip=ip),
             Int32(false_value).ir_value(loc=loc, ip=ip),
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ctz_u32(x, *, loc=None, ip=None) -> Int32:
+    """Count trailing zeros of nonzero uint32 x (2 PTX ops: brev + clz)."""
+    return Int32(
+        llvm.inline_asm(
+            Int32.mlir_type,
+            [cutlass.Uint32(x).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 r; brev.b32 r, $1; clz.b32 $0, r; }",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
             ip=ip,
         )
